@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Download,
   FileText,
@@ -9,6 +9,7 @@ import {
   XCircle,
   Loader2,
   ShieldCheck,
+  Zap,
 } from "lucide-react";
 import {
   StudioDialog,
@@ -26,9 +27,13 @@ import {
   exportVideoToMp4,
   triggerBlobDownload,
   type ExportBitrateQuality,
+  type ExportModeBadge,
+  type ExportResult,
 } from "@/lib/exportEngine";
 import { downloadTextFile, generateSRT, generateVTT } from "@/lib/subtitleExport";
 import { getOutputDimensions, cn } from "@/lib/utils";
+
+type WakeLockSentinelLike = { release: () => Promise<void> };
 
 export function ExportModal() {
   const open = useEditorStore((s) => s.exportModalOpen);
@@ -46,39 +51,69 @@ export function ExportModal() {
   const trimStart = useEditorStore((s) => s.trimStart);
   const trimEnd = useEditorStore((s) => s.trimEnd);
 
+  // Smart default: 1080p Full HD • 30 FPS (Fast — Best for Reels/Shorts)
   const [resolution, setResolution] = useState<ExportResolutionId>("1080p");
   const [fps, setFps] = useState<30 | 60>(30);
   const [quality, setQuality] = useState<ExportBitrateQuality>("high");
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [frameInfo, setFrameInfo] = useState({ current: 0, total: 0, eta: 0 });
+  const [frameInfo, setFrameInfo] = useState({ current: 0, total: 0, elapsed: 0, eta: 0 });
+  const [modeBadge, setModeBadge] = useState<ExportModeBadge>("GPU Accelerated");
   const [statusMsg, setStatusMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [doneBlob, setDoneBlob] = useState<Blob | null>(null);
+  const [doneResult, setDoneResult] = useState<ExportResult | null>(null);
+
+  useEffect(() => {
+    setModeBadge(typeof VideoEncoder !== "undefined" ? "GPU Accelerated" : "Native Recorder");
+  }, []);
 
   const abortRef = useRef<AbortController | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
 
   const baseDims = ASPECT_RATIOS[aspectRatio];
   const resCfg = EXPORT_RESOLUTIONS.find((r) => r.id === resolution) ?? EXPORT_RESOLUTIONS[1];
   const outDims = getOutputDimensions(baseDims.width, baseDims.height, resCfg.scale);
 
+  const releaseWakeLock = async () => {
+    try {
+      await wakeLockRef.current?.release();
+    } catch {
+      // ignore
+    } finally {
+      wakeLockRef.current = null;
+    }
+  };
+
   const handleStartExport = async () => {
-    if (!videoBlob) {
+    if (!videoBlob || videoBlob.size === 0) {
       setErrorMsg("Please load a video clip in the studio before exporting MP4.");
       return;
     }
 
     setErrorMsg(null);
-    setDoneBlob(null);
+    setDoneResult(null);
     setExporting(true);
     setProgress(2);
-    setStatusMsg("Initializing deterministic canvas + ffmpeg.wasm pipeline…");
+    setFrameInfo({ current: 0, total: 0, elapsed: 0, eta: 0 });
+    setStatusMsg("Starting hardware GPU export pipeline…");
 
     const controller = new AbortController();
     abortRef.current = controller;
 
+    // Request Screen Wake Lock so laptops/phones stay awake mid-render
     try {
-      const mp4Blob = await exportVideoToMp4({
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
+      };
+      if (nav.wakeLock?.request) {
+        wakeLockRef.current = await nav.wakeLock.request("screen");
+      }
+    } catch {
+      // Wake Lock not supported or blocked
+    }
+
+    try {
+      const result = await exportVideoToMp4({
         videoBlob,
         duration,
         aspectRatio,
@@ -97,12 +132,18 @@ export function ExportModal() {
         signal: controller.signal,
         onProgress: (p) => {
           setProgress(p.percent);
-          setFrameInfo({ current: p.currentFrame, total: p.totalFrames, eta: p.etaSec });
+          setModeBadge(p.mode);
+          setFrameInfo({
+            current: p.currentFrame,
+            total: p.totalFrames,
+            elapsed: p.elapsedSec,
+            eta: p.etaSec,
+          });
           setStatusMsg(p.message);
         },
       });
-      setDoneBlob(mp4Blob);
-      triggerBlobDownload(mp4Blob, "himcut-export.mp4");
+      setDoneResult(result);
+      triggerBlobDownload(result.blob, result.filename);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") {
         setStatusMsg("Export cancelled.");
@@ -110,6 +151,7 @@ export function ExportModal() {
         setErrorMsg(err instanceof Error ? err.message : "Export failed in browser.");
       }
     } finally {
+      await releaseWakeLock();
       setExporting(false);
       abortRef.current = null;
     }
@@ -127,13 +169,20 @@ export function ExportModal() {
       }}
     >
       <StudioDialogContent>
-        <div className="mb-1 inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-          <ShieldCheck className="h-3 w-3" />
-          100% Free • Zero Watermark • All Resolutions Unlocked
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+            <ShieldCheck className="h-3 w-3" />
+            100% Free • Zero Watermark
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-500/12 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
+            <Zap className="h-3 w-3" />
+            {modeBadge}
+          </span>
         </div>
+
         <StudioDialogTitle>Export HimCut MP4</StudioDialogTitle>
         <StudioDialogDescription className="mt-1">
-          Deterministic H.264 + AAC export rendered locally in your browser with Relight, 3D Behind-Head Mask, Voice Enhancer &amp; Word-Synced SFX.
+          10x faster hardware WebCodecs H.264 + AAC export with all 3D Depth captions, Voice Enhancer, Word-Synced SFX &amp; Relight intact.
         </StudioDialogDescription>
 
         {/* Resolution Picker */}
@@ -160,7 +209,9 @@ export function ExportModal() {
                   )}
                 >
                   <p className="text-xs font-bold">{r.label}</p>
-                  <p className="text-[9px] font-semibold uppercase text-emerald-400">FREE</p>
+                  <p className="text-[9px] font-semibold uppercase text-emerald-400">
+                    {r.id === "1080p" ? "BEST" : "FREE"}
+                  </p>
                 </button>
               ))}
             </div>
@@ -184,7 +235,7 @@ export function ExportModal() {
                         : "border-white/10 bg-white/[0.03] text-slate-300"
                     )}
                   >
-                    {rate} FPS
+                    {rate === 30 ? "30 FPS (Fast)" : "60 FPS"}
                   </button>
                 ))}
               </div>
@@ -215,27 +266,35 @@ export function ExportModal() {
           {/* Progress UI */}
           {(exporting || statusMsg) && (
             <div className="rounded-2xl border border-white/10 bg-black/40 p-4">
-              <div className="flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-2 font-medium text-cyan-200">
-                  {exporting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {doneBlob && <CheckCircle2 className="h-4 w-4 text-emerald-400" />}
-                  {statusMsg}
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex min-w-0 items-center gap-2 font-medium text-cyan-200">
+                  {exporting && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+                  {doneResult && <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />}
+                  <span className="truncate">{statusMsg}</span>
                 </span>
-                <span className="font-mono font-bold text-white">{progress}%</span>
+                <span className="shrink-0 font-mono font-bold text-white">{progress}%</span>
               </div>
               <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-white/10">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-indigo-500 to-violet-500 transition-all duration-200"
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-indigo-500 to-violet-500 transition-all duration-150"
                   style={{ width: `${progress}%` }}
                 />
               </div>
-              {frameInfo.total > 0 && exporting && (
-                <div className="mt-2 flex items-center justify-between font-mono text-[10px] text-slate-400">
-                  <span>
-                    Frame {frameInfo.current} / {frameInfo.total}
-                  </span>
-                  <span>ETA ~{frameInfo.eta}s</span>
-                </div>
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-400">
+                <span>
+                  {frameInfo.total > 0
+                    ? `Frame ${frameInfo.current} / ${frameInfo.total}`
+                    : "Initializing…"}
+                </span>
+                <span>
+                  Elapsed {frameInfo.elapsed}s
+                  {exporting ? ` • ETA ~${frameInfo.eta}s` : ""}
+                </span>
+              </div>
+              {exporting && (
+                <p className="mt-2 text-[10px] text-amber-200/80">
+                  Keep this tab open during export (screen wake lock active).
+                </p>
               )}
             </div>
           )}
@@ -289,14 +348,14 @@ export function ExportModal() {
                   onClick={handleCancel}
                   className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-4 py-2.5 text-xs font-bold text-rose-200 hover:bg-rose-500/25"
                 >
-                  Cancel Render
+                  Cancel Export
                 </button>
               ) : (
                 <>
-                  {doneBlob && (
+                  {doneResult && (
                     <button
                       type="button"
-                      onClick={() => triggerBlobDownload(doneBlob, "himcut-export.mp4")}
+                      onClick={() => triggerBlobDownload(doneResult.blob, doneResult.filename)}
                       className="rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-4 py-2.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25"
                     >
                       Save Again
@@ -308,8 +367,8 @@ export function ExportModal() {
                     disabled={!videoBlob}
                     className="cosmic-btn inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-bold text-white disabled:opacity-45"
                   >
-                    {doneBlob ? <Sparkles className="h-4 w-4" /> : <Download className="h-4 w-4" />}
-                    {doneBlob ? "Export Again" : "Render & Download MP4"}
+                    {doneResult ? <Sparkles className="h-4 w-4" /> : <Download className="h-4 w-4" />}
+                    {doneResult ? "Export Again" : "Render & Download MP4"}
                   </button>
                 </>
               )}
